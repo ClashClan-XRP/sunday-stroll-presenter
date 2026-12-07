@@ -1,5 +1,6 @@
 // Local persistence for the presentation archive (browser localStorage).
 // NOTE: localStorage is per-browser. A shared backend is needed for cross-device archives.
+import { cachedServerDeck, saveServerDeck, fetchServerDeck } from './api.js'
 const KEY = 'ssp_archive_v1'
 const OLD_KEY = 'swp_archive_v1' // storage key used before the project rename
 
@@ -79,7 +80,7 @@ export function write(list) {
   } catch (e) {
     if (!isQuota(e)) throw e
     // Pictures are the bulk of a deck. Keep the text and drop the image bytes.
-    const slim = stripImages(list)
+    const slim = stripImages(list).map(p => (p && Array.isArray(p.slides) ? { ...p, slim: true } : p))
     try {
       localStorage.setItem(KEY, JSON.stringify(slim))
     } catch (again) {
@@ -89,16 +90,27 @@ export function write(list) {
   }
 }
 
-export function savePresentation(pres) {
+// Saves on this device and (in the background) on the server, so the deck is not stuck on one browser.
+// A copy whose pictures were dropped for space (slim) is never pushed over the full server copy.
+export function savePresentation(pres, { server = true } = {}) {
   const h = hiddenIds(); if (h.delete(pres.id)) setHidden(h)
   const list = loadArchive().filter(p => p.id !== pres.id)
   const updated = { ...pres, updatedAt: new Date().toISOString() }
   const stored = write([updated, ...list])
-  return stored[0]
+  if (server && !updated.slim && typeof fetch === 'function') {
+    const { slim: _s, server: _v, ...clean } = updated
+    lastServerSave = saveServerDeck(clean).then(r => { globalThis.window?.dispatchEvent?.(new CustomEvent('ssp-server-save', { detail: { id: pres.id, ...r } })); return r })
+  }
+  // keep the full copy in memory for this session even when local storage had to drop pictures
+  return stored[0]?.slim ? { ...updated, slim: false } : stored[0]
 }
+export let lastServerSave = Promise.resolve(null)
 
 export function getPresentation(id) {
-  return loadArchive().find(p => p.id === id) || null
+  const local = loadArchive().find(p => p.id === id) || null
+  const server = cachedServerDeck(id)
+  if (local && !local.slim) return local
+  return server || local
 }
 
 // Sessions the host deleted on this device. The static server copy must not re-add them to the archive.
@@ -159,9 +171,15 @@ let indexP = null
 const hostedIds = () => (indexP ||= fetch('sessions/index.json', { cache: 'no-store' }).then(r => (r.ok ? r.json() : [])).catch(() => []))
 export async function fetchServerSession(id) {
   try {
-    if (!(await hostedIds()).includes(id)) return null // not hosted: skip the request (avoids a 404)
-    const r = await fetch(`sessions/${id}.json`, { cache: 'no-store' })
-    return r.ok ? await r.json() : null
+    if ((await hostedIds()).includes(id)) {
+      const r = await fetch(`sessions/${id}.json`, { cache: 'no-store' })
+      if (r.ok) return await r.json()
+    }
+  } catch {}
+  // decks saved on the server (D1): a published deck's short ?b=ID link works on any phone
+  try {
+    const d = await fetchServerDeck(id)
+    return d && d.status === 'published' ? d : null
   } catch { return null }
 }
 
