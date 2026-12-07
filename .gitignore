@@ -2,3 +2,8 @@ node_modules/
 dist/
 .DS_Store
 *.log
+.wrangler/
+# PNG/ICO icons are generated from /workspace/icon-src (panda-stamp rule) and deployed with the Cloudflare site
+public/icons/
+public/*.png
+public/*.ico

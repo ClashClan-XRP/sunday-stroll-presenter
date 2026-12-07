@@ -9,6 +9,37 @@ Proclaim-style web presenter for PPTX slideshows with realtime QR follow-along a
 
 Deploy: `npm run build`, then publish `dist/` to the `gh-pages` branch (Pages source = gh-pages /). Published sessions placed in `public/sessions/` (plus `index.json`) load on any device.
 
+## Sunday Stroll on GidHonLabs.dev (Dec 2026)
+
+Live: https://sunday-stroll.gidhonlabs.dev/ (Cloudflare Worker + static assets). GitHub Pages keeps working and uses the same API.
+
+| Page | What it does | Home Screen |
+| --- | --- | --- |
+| `/` | Hub: three cards | Sunday Stroll |
+| `/presenter.html` | Presenter: upload or import slides, run them fullscreen with notes, switch Remote on | Presenter |
+| `/remote.html` | Remote: list of live presentations; tap one to control it from the phone | Remote |
+| `/qr.html` | Devotional QR: the bulletin QR and link for the week | Devotional QR |
+
+Each page has its own title, `apple-mobile-web-app-title`, apple-touch-icon and web manifest, so each can be added to the Home Screen separately.
+
+**Upload / import.** `.pptx` and `.pdf` (Google Slides or Docs "Download as" files), `.gslides`/`.gdoc` Drive-for-desktop shortcuts, or a pasted Google
+Slides / Docs / Drive share link ("Anyone with the link"); the Worker fetches the export server-side (`/api/import`: Slides `/export/pptx` or `/export/pdf`,
+Docs `export?format=pdf`). The file type is detected from its bytes (`src/lib/importFile.js`) before parsing. Root cause of the old "Could not parse PPTX:
+Can't find end of central directory" error: every file went to the PPTX (zip) parser, so a PDF/DOCX/shortcut saved from Google failed. If the full PPTX layout
+parser fails on a real deck, a text-and-notes fallback (`src/lib/pptxFallback.js`) still imports it. Regression tests: `npm test` (`src/lib/googleImport.test.mjs`
+builds Google-style .pptx/.pdf/.gslides fixtures in code).
+
+**Server storage.** Uploads are saved on the device and in D1 (`sunday-stroll-db`, decks chunked in `deck_chunks`) so they open on any device. The browser that
+uploads a deck keeps an edit key (server stores only its hash). While the default deck is the built-in demo, the next upload (checkbox on by default) becomes the
+default deck; the uploader can change it later with **Make default**. The old default (Sermon_Dev) is an "Archive demo" item.
+
+**Remote.** Demo mode (default): the presenter flips **Remote On**; the presentation appears on `/remote.html` with its title and presenter name; a phone taps it and
+controls it through a Durable Object (`LiveHub`, WebSocket hibernation) at `/api/live`, across devices and networks. **Secure pairing code** (off by default) brings back
+the encrypted code pairing described above.
+
+Deploy: `npm run build && npx wrangler deploy` (D1 migrations: `npx wrangler d1 migrations apply sunday-stroll-db --remote`).
+GitHub Pages: `VITE_ICON_BASE=https://sunday-stroll.gidhonlabs.dev/ npm run build`, then publish `dist/` to `gh-pages` (icons load from the Cloudflare site).
+
 ## Features
 
 - Upload PPTX presentations

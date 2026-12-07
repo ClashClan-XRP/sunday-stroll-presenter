@@ -7,11 +7,13 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test src/lib/store.test.mjs src/lib/uploadError.test.mjs src/lib/pairing.test.mjs"
+    "test": "node --test src/lib/store.test.mjs src/lib/uploadError.test.mjs src/lib/pairing.test.mjs src/lib/googleImport.test.mjs"
   },
   "dependencies": {
+    "jszip": "^3.10.2",
     "mqtt": "^5.16.1",
     "nostr-tools": "^2.26.0",
+    "pdfjs-dist": "^4.10.38",
     "peerjs": "^1.5.5",
     "pptxgenjs": "^3.12.0",
     "pptxtojson": "^1.1.0",
