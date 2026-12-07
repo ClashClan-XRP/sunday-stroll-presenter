@@ -1,0 +1,14 @@
+// Cloudflare deploy for sunday-stroll.gidhonlabs.dev: static app (dist/) + API worker (worker/index.js).
+// Deploy: npm run build && npx wrangler deploy
+{
+  "name": "gidhon-sunday-stroll",
+  "account_id": "c33848802ab5d6ac51a7b501074b00bd",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "./dist", "binding": "ASSETS", "not_found_handling": "none", "run_worker_first": ["/api/*"] },
+  "routes": [{ "pattern": "sunday-stroll.gidhonlabs.dev", "custom_domain": true }],
+  "d1_databases": [{ "binding": "DB", "database_name": "sunday-stroll-db", "database_id": "55ce1b15-0d8b-4b67-80e3-24eef0bcec79", "migrations_dir": "worker/migrations" }],
+  "durable_objects": { "bindings": [{ "name": "LIVE", "class_name": "LiveHub" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LiveHub"] }],
+  "observability": { "enabled": true }
+}
