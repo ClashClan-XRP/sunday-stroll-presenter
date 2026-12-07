@@ -40,6 +40,20 @@ const bgStyle = bg => {
   return { background: '#000' }
 }
 
+// Text with no colour of its own (Google exports often leave it to the theme) must still be readable:
+// dark ink on light slides, white on dark ones.
+const lum = hex => {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim())
+  if (!m) return null
+  const n = parseInt(m[1], 16), c = [n >> 16, (n >> 8) & 255, n & 255].map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 })
+  return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+export function inkFor(bg) {
+  const c = bg?.type === 'color' ? bg.color : bg?.type === 'gradient' ? bg.colors?.[0]?.color : null
+  const l = lum(c)
+  return l !== null && l > 0.45 ? '#111111' : '#ffffff'
+}
+
 const overlaps = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
 
 // QR badge: code is 15% of slide height (badge ~20% with quiet zone and caption), in a corner that doesn't cover any text box.
@@ -68,7 +82,7 @@ export function SlideStage({ slide, qr, sermonTitle, className = '', style, test
   const original = slide && slide.elements?.length && !slide.edited
   const stageStyle = {
     width: `${layout.w}pt`, height: `${layout.h}pt`, transform: `translate(-50%, -50%) scale(${scale})`,
-    ...(original ? bgStyle(slide.bg) : { background: '#000' })
+    ...(original ? { ...bgStyle(slide.bg), color: inkFor(slide.bg) } : { background: '#000' })
   }
   return (
     <div ref={boxRef} className={`stage-box ${className}`} style={{ ...(fill ? {} : { aspectRatio: `${layout.w} / ${layout.h}` }), ...style }} data-testid={testid}>

@@ -1,8 +1,12 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
 import { parse } from 'pptxtojson'
-import { loadArchive, savePresentation, getPresentation, deletePresentation, newId, encodePortable, decodePortable, seedFromServer, fetchServerSession, exportSessionJson } from './lib/store'
-import { uploadErrorMessage } from './lib/uploadError'
+import { loadArchive, savePresentation, getPresentation, deletePresentation, newId, encodePortable, decodePortable, seedFromServer, fetchServerSession, exportSessionJson, lastServerSave } from './lib/store'
+import { uploadErrorMessage, friendlyError } from './lib/uploadError'
+import { detectFormat, unsupportedMessage, ACCEPT } from './lib/importFile'
+import { fallbackSlides } from './lib/pptxFallback'
+import { importFromLink, listServerDecks, fetchServerDeck, makeDefault, ownsDeck, deleteServerDeck, API_BASE } from './lib/api'
+import { startLiveHost, startLiveList, startLiveRemote, newLiveId } from './lib/live'
 import { generateDevotionals, detectTheme, DAYS, BOOKS, VERSIONS, formatRef, passageUrl, dayDate, scriptureLabel } from './lib/devotionals'
 import { downloadPptx, downloadDevotionals } from './lib/exporters'
 import { SlideStage } from './SlideStage'
@@ -18,30 +22,40 @@ const htmlToText = html => {
   return (doc.body.textContent || '').replace(/\u00a0/g, ' ').split('\n').map(l => l.trim()).filter(Boolean).join('\n')
 }
 
+// Each function has its own page (and Home Screen icon): / hub, presenter.html, remote.html, qr.html.
+// Old links (?session=…, ?remote=CODE, ?b=…) keep working on any of them.
+const ICON = p => `${import.meta.env.VITE_ICON_BASE || ''}icons/${p}`
+const PAGE_OF = { hub: '', home: 'presenter.html', 'remote-list': 'remote.html', qr: 'qr.html' }
+const pageMode = (path = window.location.pathname) => {
+  if (/\/presenter(\.html)?$/.test(path)) return 'home'
+  if (/\/remote(\.html)?$/.test(path)) return 'remote-list'
+  if (/\/qr(\.html)?$/.test(path)) return 'qr'
+  if (/\/bulletin(\.html)?$/.test(path)) return 'qr'
+  return 'hub'
+}
 const readUrl = () => {
   const q = new URLSearchParams(window.location.search)
   if (q.has('remote')) return { mode: 'remote', code: normalizeCode(q.get('remote')) }
+  if (q.get('live')) return { mode: 'live-remote', liveId: q.get('live') }
   if (q.get('b')) { const [id, f] = q.get('b').split('.'); return { mode: 'bulletin', session: id, f: f || null, a: null, h: window.location.hash } }
-  return { session: q.get('session'), mode: q.get('mode') || (q.get('session') ? 'present' : 'home'), what: q.get('what'), day: q.get('day'), noprint: q.get('noprint'), a: q.get('a'), f: q.get('f'), h: window.location.hash }
+  return { session: q.get('session'), mode: q.get('mode') || (q.get('session') ? 'present' : pageMode()), what: q.get('what'), day: q.get('day'), noprint: q.get('noprint'), a: q.get('a'), f: q.get('f'), h: window.location.hash }
 }
 
 // Drop a view entry filename so links made while that page is open stay on the
 // site root. Existing ?session / ?remote / ?b URLs keep working.
 const base = () => {
-  const path = window.location.pathname.replace(/\/(?:index|presenter|remote|bulletin|qr)\.html$/, '/')
+  const path = window.location.pathname.replace(/\/(?:index|presenter|remote|bulletin|qr)(?:\.html)?$/, '/')
   return `${window.location.origin}${path}`
 }
 const DEFAULT_TITLE = 'Sunday Stroll Through The Week - Camp Carroll'
+export const TITLES = { hub: 'Sunday Stroll', presenter: 'Presenter - Sunday Stroll', remote: 'Remote - Sunday Stroll', qr: 'Devotional QR - Sunday Stroll', bulletin: 'Devotionals - Sunday Stroll' }
 export function documentTitle(route = readUrl(), path = window.location.pathname) {
-  if (/\/qr\.html$/.test(path)) return 'Sunday Stroll - QR'
-  if (/\/remote\.html$/.test(path)) return 'Sunday Stroll - Remote'
-  if (/\/bulletin\.html$/.test(path)) return 'Sunday Stroll - Bulletin'
-  if (/\/presenter\.html$/.test(path)) return 'Sunday Stroll - Presenter'
   const q = new URLSearchParams(window.location.search)
-  if (q.has('b')) return 'Sunday Stroll - QR'
-  if (route?.mode === 'remote') return 'Sunday Stroll - Remote'
-  if (route?.mode === 'bulletin' || route?.mode === 'devotionals') return 'Sunday Stroll - Bulletin'
-  if (route?.mode === 'present') return 'Sunday Stroll - Presenter'
+  if (q.has('b') || route?.mode === 'bulletin' || route?.mode === 'devotionals') return TITLES.bulletin
+  if (route?.mode === 'remote' || route?.mode === 'live-remote' || route?.mode === 'remote-list') return TITLES.remote
+  if (route?.mode === 'qr') return TITLES.qr
+  if (['present', 'edit', 'home'].includes(route?.mode)) return TITLES.presenter
+  if (route?.mode === 'hub') return TITLES.hub
   return DEFAULT_TITLE
 }
 // The audience QR opens the all-week bulletin. (Live slide sync is deferred - see README.)
@@ -52,7 +66,7 @@ const nextSunday = () => { const d = new Date(); d.setDate(d.getDate() + ((7 - d
 function Header({ children, nav, viewer }) {
   return (
     <header className="header no-print">
-      <div className="logo" style={{ cursor: viewer ? 'default' : 'pointer' }} onClick={() => { if (!viewer) nav({ mode: 'home' }) }}>
+      <div className="logo" style={{ cursor: viewer ? 'default' : 'pointer' }} onClick={() => { if (!viewer) nav({ mode: 'hub' }) }}>
         <div className="logo-icon">P</div>
         Sunday Stroll Through The Week - Camp Carroll
       </div>
@@ -86,10 +100,13 @@ function App() {
   useEffect(() => { document.title = documentTitle(route) }, [route])
   const nav = useCallback(params => {
     const q = new URLSearchParams()
-    Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== null && !(k === 'mode' && v === 'home')) q.set(k, v) })
+    const page = params.mode in PAGE_OF ? PAGE_OF[params.mode] : null
+    Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== null && !(k === 'mode' && page !== null)) q.set(k, v) })
     const qs = q.toString()
-    window.history.pushState({}, '', qs ? `?${qs}` : window.location.pathname)
+    const path = page !== null ? `${base().replace(/^https?:\/\/[^/]+/, '')}${page}` : window.location.pathname
+    window.history.pushState({}, '', `${path}${qs ? `?${qs}` : ''}`)
     setRoute(readUrl())
+    window.scrollTo?.(0, 0)
   }, [])
   useEffect(() => {
     // popstate (back/forward) and hashchange (a share link pasted into the same tab) both re-read the URL
@@ -102,7 +119,7 @@ function App() {
   const [ready, setReady] = useState(false)
   // Keep-alive for bulletins published from this browser: re-post to the relays every 20 minutes while it's open.
   useEffect(() => {
-    if (['bulletin', 'devotionals', 'print', 'remote'].includes(route.mode)) return
+    if (['bulletin', 'devotionals', 'print', 'remote', 'live-remote', 'remote-list', 'hub', 'qr'].includes(route.mode)) return
     const run = () => keepAlive().catch(() => {})
     const t = setTimeout(run, 4000), iv = setInterval(run, 20 * 60 * 1000)
     return () => { clearTimeout(t); clearInterval(iv) }
@@ -111,63 +128,201 @@ function App() {
   // never get the archive copied into their browser, so a congregant's home page shows no Edit/Delete.
   const { mode, session } = route
   useEffect(() => {
-    const viewerPage = ['bulletin', 'devotionals', 'print', 'remote'].includes(mode)
+    const viewerPage = ['bulletin', 'devotionals', 'print', 'remote', 'live-remote', 'remote-list'].includes(mode)
     if (viewerPage && !loadArchive().length) localStorage.setItem('ssp_viewer_v1', '1')
-    const seed = mode === 'edit' || mode === 'present' || (mode === 'home' && !localStorage.getItem('ssp_viewer_v1'))
-    if (seed && !ready) seedFromServer().finally(() => setReady(true)); else setReady(true)
+    setReady(true)
   }, [mode])
 
   if (!ready) return <div className="app"><main className="main"><p className="muted">Loading…</p></main></div>
   if (mode === 'bulletin' || mode === 'devotionals') return <Bulletin key={`${session}${route.h}${route.a}${route.f}`} id={session} who={{ a: route.a, f: route.f }} nav={nav} />
   if (mode === 'print') return <PrintView key={`${session}${route.h}`} route={route} />
   if (mode === 'remote') return <RemoteControl code={route.code} />
-  if (mode === 'edit') return <Editor id={session} nav={nav} />
-  if (mode === 'present') return <Presenter id={session} nav={nav} />
+  if (mode === 'live-remote') return <RemoteControl key={route.liveId} liveId={route.liveId} nav={nav} />
+  if (mode === 'remote-list') return <LiveRemoteList nav={nav} />
+  if (mode === 'qr') return <QrPage nav={nav} />
+  if (mode === 'edit') return <DeckGate key={session} id={session} nav={nav}><Editor id={session} nav={nav} /></DeckGate>
+  if (mode === 'present') return <DeckGate key={session} id={session} nav={nav}><Presenter id={session} nav={nav} /></DeckGate>
+  if (mode === 'hub') return <Hub nav={nav} />
   return <Home nav={nav} />
 }
 
-// ---------- Home: upload + archive (presenter link) ----------
+// A deck that isn't on this device yet (picked from the server list, or opened on a new laptop) is fetched first.
+function DeckGate({ id, nav, children }) {
+  const [state, setState] = useState(() => (getPresentation(id) ? 'ok' : 'loading'))
+  useEffect(() => {
+    if (state !== 'loading') return
+    let live = true
+    fetchServerDeck(id).catch(() => null).then(async d => {
+      if (d) return d
+      await seedFromServer() // static copy (GitHub Pages / offline fallback)
+      return getPresentation(id)
+    }).then(d => { if (live) setState(d ? 'ok' : 'missing') })
+    return () => { live = false }
+  }, [id, state])
+  if (state === 'loading') return <div className="app"><main className="main"><p className="muted">Loading presentation…</p></main></div>
+  if (state === 'missing') return <NotFound nav={nav} msg="That presentation isn't on this device or the server." />
+  return children
+}
+
+const presenterName = () => localStorage.getItem('ssp_presenter_name') || ''
+
+// Turns any accepted file (or a Google link) into slides. Throws friendly errors for files we can't use.
+async function slidesFromBuffer(buffer, name, onProgress) {
+  const fmt = detectFormat(buffer, name)
+  if (fmt.kind === 'shortcut') {
+    onProgress?.('Fetching the Google file this shortcut points to…')
+    const got = await importFromLink(fmt.url, 'pptx')
+    return { ...(await slidesFromBuffer(got.buffer, `${got.title || 'Google file'}.${got.kind}`, onProgress)), title: got.title }
+  }
+  if (fmt.kind === 'pdf') {
+    const { pdfToSlides } = await import('./lib/pdfImport')
+    const slides = await pdfToSlides(buffer, (n, of) => onProgress?.(`Reading PDF page ${n} of ${of}…`))
+    if (!slides.length) throw friendlyError('That PDF has no pages.')
+    return { slides, format: 'pdf' }
+  }
+  if (fmt.kind === 'pptx') {
+    try {
+      const result = await parse(buffer, { imageMode: 'base64', videoMode: 'none', audioMode: 'none' })
+      if (!result?.slides?.length) throw new Error('no slides found')
+      return { slides: await importSlides(result, htmlToText), format: 'pptx' }
+    } catch (err) {
+      console.warn('Full PPTX import failed, keeping text and notes only:', err)
+      const slides = await fallbackSlides(buffer).catch(() => [])
+      if (slides.length) return { slides, format: 'pptx', textOnly: true, warning: `Some slide designs couldn't be read (${err.message}), so this deck was imported as text and notes only.` }
+      throw err
+    }
+  }
+  throw friendlyError(unsupportedMessage(fmt.kind, name || 'This file'))
+}
+
 function Home({ nav }) {
   const [archive, setArchive] = useState(loadArchive())
-  const [busy, setBusy] = useState(false)
+  const [server, setServer] = useState({ decks: [], defaultId: null, defaultClaimable: false, status: 'loading' })
+  const [busy, setBusy] = useState('')
+  const [note, setNote] = useState('')
+  const [link, setLink] = useState('')
+  const [linkFormat, setLinkFormat] = useState('pptx')
+  const [makeDef, setMakeDef] = useState(true)
   const fileRef = useRef(null)
+
+  const refresh = useCallback(() => {
+    listServerDecks().then(d => setServer({ ...d, status: 'ok' })).catch(() => {
+      setServer(s => ({ ...s, status: 'offline' }))
+      seedFromServer().then(() => setArchive(loadArchive()))
+    })
+  }, [])
+  useEffect(() => { refresh() }, [refresh])
+
+  const finish = async (slides, meta) => {
+    const theme = detectTheme(slides)
+    const title = meta.title || slides[0]?.title || meta.fileName.replace(/\.(pptx|pdf)$/i, '')
+    const pres = savePresentation({
+      id: newId(), title, fileName: meta.fileName, source: meta.source || 'upload', presenter: presenterName(),
+      theme, weekOf: nextSunday(), version: 'ESV', slides, devotionals: generateDevotionals(slides, theme, 'ESV'), status: 'draft', createdAt: new Date().toISOString(), publishedAt: null
+    })
+    setBusy('Saving to the server…')
+    const r = await lastServerSave
+    let msg = r?.ok ? 'Saved on the server, so it opens on any device.' : `Saved on this device only (server: ${r?.error || 'unreachable'}).`
+    if (r?.ok && makeDef && server.defaultClaimable) {
+      try { await makeDefault(pres.id); msg += ' It is now the default deck.' } catch (e) { msg += ` Could not make it the default: ${e.message}` }
+    }
+    sessionStorage.setItem('ssp_upload_note', [meta.warning, msg].filter(Boolean).join(' '))
+    nav({ session: pres.id, mode: 'edit' })
+  }
 
   const onUpload = async e => {
     const file = e.target.files[0]
+    e.target.value = ''
     if (!file) return
     localStorage.removeItem('ssp_viewer_v1') // this browser is a presenter now
-    setBusy(true)
+    setBusy('Reading slides…'); setNote('')
     try {
-      const result = await parse(await file.arrayBuffer(), { imageMode: 'base64', videoMode: 'none', audioMode: 'none' })
-      const slides = await importSlides(result, htmlToText)
-      const theme = detectTheme(slides)
-      const pres = savePresentation({
-        id: newId(), title: slides[0]?.title || file.name.replace(/\.pptx$/i, ''), fileName: file.name,
-        theme, weekOf: nextSunday(), version: 'ESV', slides, devotionals: generateDevotionals(slides, theme, 'ESV'), status: 'draft', createdAt: new Date().toISOString(), publishedAt: null
-      })
-      nav({ session: pres.id, mode: 'edit' })
+      const buf = await file.arrayBuffer()
+      const got = await slidesFromBuffer(buf, file.name, setBusy)
+      await finish(got.slides, { fileName: file.name, title: got.title, warning: got.warning })
     } catch (err) {
-      console.error('Parse error:', err)
+      console.error('Upload error:', err)
+      setNote(uploadErrorMessage(err))
       alert(uploadErrorMessage(err))
-    } finally { setBusy(false) }
+    } finally { setBusy('') }
+  }
+
+  const onLink = async () => {
+    if (!link.trim()) return
+    localStorage.removeItem('ssp_viewer_v1')
+    setBusy('Fetching from Google…'); setNote('')
+    try {
+      const got = await importFromLink(link.trim(), linkFormat)
+      const res = await slidesFromBuffer(got.buffer, `${got.title || 'Google file'}.${got.kind}`, setBusy)
+      await finish(res.slides, { fileName: `${got.title || 'Google file'}.${got.kind}`, title: got.title, source: `google-${got.source}`, warning: res.warning })
+    } catch (err) {
+      console.error('Import error:', err)
+      setNote(err.friendly || /Google|link|Share/.test(err.message) ? err.message : uploadErrorMessage(err))
+    } finally { setBusy('') }
   }
 
   const remove = id => {
     const p = getPresentation(id)
     if (!confirm(p?.online ? 'Delete this presentation and remove its online bulletin? Phones will no longer open its QR.' : 'Delete this presentation from the archive?')) return
     if (p?.online) deleteOnline(id).catch(() => {})
+    if (ownsDeck(id)) deleteServerDeck(id).catch(() => {}).then(refresh)
     deletePresentation(id); setArchive(loadArchive())
   }
+  const setDefault = async id => {
+    try { await makeDefault(id); refresh() } catch (e) { alert(e.message) }
+  }
+
+  // one list: this device's decks plus the server's (server copy wins for metadata)
+  const localIds = new Set(archive.map(p => p.id))
+  const rows = [
+    ...server.decks.map(d => ({ ...d, local: localIds.has(d.id), ...(archive.find(p => p.id === d.id) ? { theme: archive.find(p => p.id === d.id).theme, weekOf: archive.find(p => p.id === d.id).weekOf } : {}) })),
+    ...archive.filter(p => !server.decks.some(d => d.id === p.id)).map(p => ({ id: p.id, title: p.title, slides: p.slides.length, status: p.status, updatedAt: p.updatedAt || p.createdAt, theme: p.theme, weekOf: p.weekOf, local: true, server: false }))
+  ]
+  const def = rows.find(r => r.id === server.defaultId) || null
+  const rest = rows.filter(r => r !== def)
 
   return (
     <div className="app">
-      <Header nav={nav} />
+      <Header nav={nav}>
+        <button className="btn btn-secondary" onClick={() => nav({ mode: 'remote-list' })}>Remote</button>
+        <button className="btn btn-secondary" onClick={() => nav({ mode: 'qr' })}>Devotional QR</button>
+      </Header>
       <main className="main">
-        <div className="upload-area" onClick={() => fileRef.current?.click()}>
-          <h2 style={{ marginBottom: '1rem' }}>{busy ? 'Reading slides…' : 'Upload Your PPTX Presentation'}</h2>
-          <p style={{ color: 'var(--text-secondary)', marginBottom: '1.5rem' }}>Upload, review slides and devotionals, then publish. Styled after Proclaim.</p>
-          <button className="btn">Choose PPTX File</button>
-          <input ref={fileRef} data-testid="upload" type="file" accept=".pptx" style={{ display: 'none' }} onChange={onUpload} />
+        <h1 className="page-title"><img src={ICON('presenter/icon-192.png?v=1')} alt="" className="page-icon" />Presenter</h1>
+        <p className="muted page-lede">Run your slides fullscreen with speaker notes, and let a phone be the remote.</p>
+        {def && (
+          <section className="default-deck" data-testid="default-deck">
+            <div>
+              <span className="badge published">Default deck</span>
+              <h2>{def.title}</h2>
+              <p className="small muted">{def.slides} slides{def.presenter ? ` · ${def.presenter}` : ''} · updated {new Date(def.updatedAt).toLocaleString()}</p>
+            </div>
+            <div className="row-actions">
+              <button className="btn" data-testid="present-default" onClick={() => nav({ session: def.id, mode: 'present' })}>Present</button>
+              <button className="btn btn-secondary" onClick={() => nav({ session: def.id, mode: 'edit' })}>Review / Edit</button>
+            </div>
+          </section>
+        )}
+        <div className="upload-area" onClick={e => { if (!e.target.closest('.import-google, label, input, select, button')) fileRef.current?.click() }}>
+          <h2 style={{ marginBottom: '0.5rem' }}>{busy || 'Upload slides'}</h2>
+          <p style={{ color: 'var(--text-secondary)', marginBottom: '1rem' }}>PowerPoint (.pptx) or PDF, including files downloaded from Google Slides or Google Docs.</p>
+          <button className="btn" data-testid="choose-file" onClick={() => fileRef.current?.click()} disabled={!!busy}>Choose .pptx or .pdf</button>
+          <input ref={fileRef} data-testid="upload" type="file" accept={ACCEPT} style={{ display: 'none' }} onChange={onUpload} />
+          {server.defaultClaimable && <label className="small make-default"><input type="checkbox" checked={makeDef} onChange={e => setMakeDef(e.target.checked)} data-testid="make-default" /> Make my upload the default deck</label>}
+          <div className="import-google" data-testid="import-google">
+            <b>Import from Google</b>
+            <p className="small muted">Paste a Google Slides or Google Docs link. In Google, set Share &gt; General access to "Anyone with the link".</p>
+            <div className="import-row">
+              <input data-testid="google-link" value={link} onChange={e => setLink(e.target.value)} placeholder="https://docs.google.com/presentation/d/…" />
+              <select value={linkFormat} onChange={e => setLinkFormat(e.target.value)} data-testid="google-format" aria-label="Import as">
+                <option value="pptx">Slides as PowerPoint (keeps notes)</option>
+                <option value="pdf">Slides as PDF (exact look)</option>
+              </select>
+              <button className="btn" data-testid="google-import" onClick={onLink} disabled={!!busy || !link.trim()}>Import</button>
+            </div>
+            <p className="small muted">Google Docs links import as PDF pages.</p>
+          </div>
+          {note && <p className="error-text" data-testid="upload-note">{note}</p>}
         </div>
         <div className="home-actions">
           <button className="btn" data-testid="upload-btn" onClick={() => fileRef.current?.click()}>Upload</button>
@@ -175,23 +330,25 @@ function Home({ nav }) {
 
         <section className="archive" data-testid="archive">
           <h2>Presentation Archive</h2>
-          {archive.length === 0 ? <p className="muted">No previous presentations yet.</p> : (
+          {server.status === 'offline' && <p className="small muted">Server list unavailable; showing this device only.</p>}
+          {rest.length === 0 ? <p className="muted">No previous presentations yet.</p> : (
             <table>
               <thead><tr><th>Title</th><th>Week of</th><th>Theme</th><th>Slides</th><th>Status</th><th>Updated</th><th /></tr></thead>
               <tbody>
-                {archive.map(p => (
-                  <tr key={p.id}>
-                    <td><b>{p.title}</b><div className="muted small">{p.id}</div></td>
+                {rest.map(p => (
+                  <tr key={p.id} data-testid={`row-${p.id}`}>
+                    <td><b>{p.title}</b>{p.demo && <span className="badge draft" style={{ marginLeft: 6 }}>Archive demo</span>}<div className="muted small">{p.id}{p.server ? ' · on server' : ' · this device only'}</div></td>
                     <td data-label="Week of" className="small">{p.weekOf || '-'}</td>
-                    <td data-label="Theme" className="small">{p.theme}</td>
-                    <td data-label="Slides">{p.slides.length}</td>
+                    <td data-label="Theme" className="small">{p.theme || '-'}</td>
+                    <td data-label="Slides">{p.slides}</td>
                     <td><span className={`badge ${p.status}`}>{p.status === 'published' ? 'Published' : 'Draft'}</span></td>
-                    <td data-label="Updated" className="small">{new Date(p.updatedAt || p.createdAt).toLocaleString()}</td>
+                    <td data-label="Updated" className="small">{p.updatedAt ? new Date(p.updatedAt).toLocaleString() : '-'}</td>
                     <td className="row-actions">
                       <button className="btn btn-secondary btn-sm" onClick={() => nav({ session: p.id, mode: 'edit' })}>Review / Edit</button>
                       <button className="btn btn-sm" onClick={() => nav({ session: p.id, mode: 'present' })}>Present</button>
                       <button className="btn btn-secondary btn-sm" data-testid="devotionals-btn" onClick={() => nav({ session: p.id, mode: 'bulletin' })}>Devotionals</button>
-                      <button className="btn btn-secondary btn-sm" onClick={() => remove(p.id)}>Delete</button>
+                      {p.server && ownsDeck(p.id) && <button className="btn btn-secondary btn-sm" data-testid={`make-default-${p.id}`} onClick={() => setDefault(p.id)}>Make default</button>}
+                      {p.local && <button className="btn btn-secondary btn-sm" onClick={() => remove(p.id)}>Delete</button>}
                     </td>
                   </tr>
                 ))}
@@ -199,6 +356,109 @@ function Home({ nav }) {
             </table>
           )}
         </section>
+      </main>
+    </div>
+  )
+}
+
+// ---------- Hub: one card per function, each its own Home Screen app ----------
+const HUB_CARDS = [
+  { mode: 'home', icon: 'presenter', title: 'Presenter', line: 'Run your slides fullscreen with speaker notes.', testid: 'hub-presenter' },
+  { mode: 'remote-list', icon: 'remote', title: 'Remote', line: 'Control a live presentation from your phone.', testid: 'hub-remote' },
+  { mode: 'qr', icon: 'qr', title: 'Devotional QR', line: 'Share this week’s devotionals bulletin and its QR code.', testid: 'hub-qr' }
+]
+function Hub({ nav }) {
+  return (
+    <div className="app">
+      <Header nav={nav} />
+      <main className="main hub">
+        <h1 className="page-title">Sunday Stroll Through The Week</h1>
+        <p className="muted page-lede">Camp Carroll Chapel. Pick what you need; each one can be added to your Home Screen on its own.</p>
+        <div className="hub-cards">
+          {HUB_CARDS.map(c => (
+            <a key={c.mode} className="hub-card" data-testid={c.testid} href={PAGE_OF[c.mode]} onClick={e => { e.preventDefault(); nav({ mode: c.mode }) }}>
+              <img src={ICON(`${c.icon}/icon-192.png?v=1`)} alt="" width="72" height="72" />
+              <div><h2>{c.title}</h2><p>{c.line}</p></div>
+            </a>
+          ))}
+        </div>
+      </main>
+    </div>
+  )
+}
+
+// ---------- Remote page: live presentations (demo mode, no code) ----------
+function LiveRemoteList({ nav }) {
+  const [items, setItems] = useState(null)
+  const [conn, setConn] = useState('connecting')
+  const ref = useRef(null)
+  useEffect(() => {
+    ref.current = startLiveList({ onList: setItems, onStatus: setConn })
+    return () => ref.current?.stop()
+  }, [])
+  const ago = t => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago` }
+  return (
+    <div className="app remote-app">
+      <Header nav={nav} />
+      <main className="main">
+        <h1 className="page-title"><img src={ICON('remote/icon-192.png?v=1')} alt="" className="page-icon" />Remote</h1>
+        <p className="muted page-lede">Tap a live presentation to control it from this phone.</p>
+        <div className={`remote-bar ${conn === 'open' ? 'ok' : ''}`} data-testid="live-conn">{conn === 'open' ? '● Live hub connected' : '○ Connecting to the live hub…'}</div>
+        {items === null ? <p className="muted">Looking for live presentations…</p>
+          : items.length === 0 ? <div className="empty-live" data-testid="live-empty"><p>No live presentations right now.</p><p className="small muted">On the laptop, open Presenter, start a deck and switch <b>Remote</b> on. It shows up here by itself.</p></div>
+          : <ul className="live-list" data-testid="live-list">
+            {items.map(it => (
+              <li key={it.liveId}>
+                <button className="live-item" data-testid="live-item" data-live={it.liveId} onClick={() => nav({ live: it.liveId })}>
+                  <span className="live-dot" />
+                  <span className="live-text"><b>{it.title}</b><span className="small muted">{it.presenter || 'Presenter'} · slide {Math.min(it.idx + 1, it.total || 1)} / {it.total || '?'} · live since {ago(it.since)}</span></span>
+                  <span className="live-go">Control ›</span>
+                </button>
+              </li>
+            ))}
+          </ul>}
+        <details className="small muted" style={{ marginTop: '2rem' }}>
+          <summary>Have a pairing code?</summary>
+          <p>If the presenter turned on <b>Secure pairing code</b>, enter the code instead.</p>
+          <button className="btn btn-secondary btn-sm" onClick={() => { window.location.href = `${base()}remote.html?remote` }}>Enter a code</button>
+        </details>
+      </main>
+    </div>
+  )
+}
+
+// ---------- Devotional QR page ----------
+function QrPage({ nav }) {
+  const [decks, setDecks] = useState(null)
+  useEffect(() => {
+    const local = loadArchive().filter(p => p.status === 'published').map(p => ({ id: p.id, title: p.title, local: true }))
+    listServerDecks().then(d => {
+      const pub = d.decks.filter(x => x.status === 'published').map(x => ({ id: x.id, title: x.title, isDefault: x.isDefault, demo: x.demo }))
+      const all = [...pub, ...local.filter(l => !pub.some(p => p.id === l.id))]
+      setDecks(all)
+    }).catch(() => { seedFromServer().then(() => setDecks(loadArchive().filter(p => p.status === 'published').map(p => ({ id: p.id, title: p.title })))) })
+  }, [])
+  const [pick, setPick] = useState(null)
+  const cur = decks?.find(d => d.id === pick) || decks?.find(d => d.isDefault) || decks?.[0]
+  const url = cur ? bulletinUrlFor(cur.id) : ''
+  return (
+    <div className="app">
+      <Header nav={nav} />
+      <main className="main">
+        <h1 className="page-title"><img src={ICON('qr/icon-192.png?v=1')} alt="" className="page-icon" />Devotional QR</h1>
+        <p className="muted page-lede">Show or share the QR code for this week’s devotionals bulletin.</p>
+        {decks === null ? <p className="muted">Loading…</p> : !cur ? <p className="muted" data-testid="qr-none">No published devotionals yet. In Presenter, open a deck, choose Review / Edit, then Publish.</p> : (
+          <div className="qr-page" data-testid="qr-page">
+            {decks.length > 1 && <select data-testid="qr-pick" value={cur.id} onChange={e => setPick(e.target.value)}>{decks.map(d => <option key={d.id} value={d.id}>{d.title}{d.isDefault ? ' (default)' : d.demo ? ' (archive demo)' : ''}</option>)}</select>}
+            <h2>{cur.title}</h2>
+            <div className="qr-big"><QRCodeSVG value={url} size={260} bgColor="#ffffff" fgColor="#0f0c29" includeMargin data-testid="qr-code" /></div>
+            <p className="small muted" data-testid="qr-url">{url}</p>
+            <div className="row-actions" style={{ justifyContent: 'center' }}>
+              <button className="btn" data-testid="qr-open" onClick={() => nav({ session: cur.id, mode: 'bulletin' })}>Open Devotionals</button>
+              <button className="btn btn-secondary" onClick={() => navigator.clipboard?.writeText(url)}>Copy link</button>
+            </div>
+          </div>
+        )}
       </main>
     </div>
   )
@@ -234,6 +494,7 @@ function Editor({ id, nav }) {
   const [saved, setSaved] = useState(true)
   const [online, setOnline] = useState('')
   const audience = useAudienceUrl(pres)
+  const [uploadNote] = useState(() => { const n = sessionStorage.getItem('ssp_upload_note'); sessionStorage.removeItem('ssp_upload_note'); return n })
   if (!pres) return <NotFound nav={nav} />
   const locked = pres.status === 'published'
 
@@ -290,6 +551,7 @@ function Editor({ id, nav }) {
           <span className={`badge ${pres.status}`}>{locked ? 'Published' : 'Draft'}</span>
         </div>
 
+        {uploadNote && <p className="host-note" data-testid="upload-saved-note">{uploadNote}</p>}
         {!locked && online && <p className="host-note" data-testid="online-status">{online}</p>}
         {locked && (
           <div className="qr-section" data-testid="publish-qr">
@@ -367,8 +629,15 @@ function Presenter({ id, nav }) {
   const [full, setFull] = useState(false)
   const [black, setBlack] = useState(false)
   const [remoteOpen, setRemoteOpen] = useState(false)
-  const [remote, setRemote] = useState(null) // { code, status }
+  const [remote, setRemote] = useState(null) // { code, status }  (secure pairing-code remote)
   const hostRef = useRef(null)
+  // Demo-mode remote: a switch puts this presentation on the Remote page's live list (no code).
+  const [liveOn, setLiveOn] = useState(false)
+  const [live, setLive] = useState({ conn: 'off', remotes: 0 })
+  const liveRef = useRef(null)
+  const liveIdRef = useRef(null)
+  const [secure, setSecure] = useState(() => localStorage.getItem('ssp_secure_pairing') === '1')
+  const [who, setWho] = useState(() => localStorage.getItem('ssp_presenter_name') || '')
   const touch = useRef(null)
   // 'off' | 'api' | 'fallback'. Pairing never writes this. Only the Fullscreen
   // button, the exit control, Esc, and fullscreenchange / webkitfullscreenchange do.
@@ -411,7 +680,26 @@ function Presenter({ id, nav }) {
     cur: lightSlide(pres?.slides[idx]), next: lightSlide(pres?.slides[idx + 1]), notes: pres?.slides[idx]?.notes || '',
     titles: pres?.slides.map(s => s.title) || []
   }
-  useEffect(() => { hostRef.current?.broadcast(stateRef.current) }, [idx, black])
+  useEffect(() => { hostRef.current?.broadcast(stateRef.current); liveRef.current?.broadcast(stateRef.current) }, [idx, black])
+  const liveMeta = () => ({ liveId: liveIdRef.current, title: sermonTitleOf(pres) || pres?.title, presenter: (localStorage.getItem('ssp_presenter_name') || 'Presenter').trim() || 'Presenter', total, idx: stateRef.current.idx, deckId: id })
+  const onRemoteCommand = m => {
+    if (m.c === 'next') go(1)
+    else if (m.c === 'prev') go(-1)
+    else if (m.c === 'goto') goto(Number(m.slide) || 0)
+    else if (m.c === 'black') setBlack(v => (typeof m.on === 'boolean' ? m.on : !v))
+  }
+  const liveStart = () => {
+    if (liveRef.current) return
+    liveIdRef.current = sessionStorage.getItem(`ssp_live_${id}`) || newLiveId()
+    sessionStorage.setItem(`ssp_live_${id}`, liveIdRef.current)
+    liveRef.current = startLiveHost({ meta: liveMeta, state: () => ({ ...stateRef.current, deckId: id }), onCommand: onRemoteCommand, onStatus: setLive })
+    setLiveOn(true)
+  }
+  const liveStop = () => { liveRef.current?.stop(); liveRef.current = null; setLiveOn(false); setLive({ conn: 'off', remotes: 0 }) }
+  useEffect(() => () => liveRef.current?.stop(), [])
+  const toggleSecure = on => { setSecure(on); localStorage.setItem('ssp_secure_pairing', on ? '1' : '0'); if (!on) { hostRef.current?.stop(); hostRef.current = null; setRemote(null); setRemoteOpen(false) } }
+  const saveWho = v => { setWho(v); localStorage.setItem('ssp_presenter_name', v) }
+  useEffect(() => { if (!liveRef.current) return; const t = setTimeout(() => liveRef.current?.reannounce(), 600); return () => clearTimeout(t) }, [who])
   const launchHost = code => {
     setRemote({ code, status: { peer: 'connecting', relay: 'connecting', mqtt: 'connecting', controller: null } })
     hostRef.current = startHost(code, {
@@ -487,11 +775,25 @@ function Presenter({ id, nav }) {
         <button className="btn btn-secondary" data-testid="devotionals-btn" onClick={() => nav({ session: id, mode: 'bulletin' })}>Devotionals</button>
         <button className="btn btn-secondary" data-testid="dl-pptx" onClick={() => downloadPptx(pres, published ? bulletinUrl : null)}>Download PPTX</button>
         <button className="btn btn-secondary" data-testid="dl-pdf" onClick={() => window.open(`${base()}?session=${id}&mode=print&what=slides`, '_blank')}>Download PDF</button>
-        <button className="btn" data-testid="remote-btn" onClick={startRemoteHost}>📱 Remote</button>
+        <label className={`switch ${liveOn ? 'on' : ''}`} data-testid="remote-toggle" title="Show this presentation on the Remote page so a phone can control it">
+          <input type="checkbox" checked={liveOn} onChange={e => { (e.target.checked ? liveStart() : liveStop()); e.target.blur() /* keep arrow keys / clicker driving the slides */ }} data-testid="remote-switch" />
+          <span className="knob" /> Remote {liveOn ? 'On' : 'Off'}
+        </label>
+        {secure && <button className="btn" data-testid="remote-btn" onClick={startRemoteHost}>📱 Pairing code</button>}
         <button className="btn fullscreen-launch" data-testid="fullscreen" onClick={enterFull}>Fullscreen</button>
       </Header>
       <main className="main">
         <h2 style={{ marginBottom: '1rem' }}>{pres.title} {!published && <span className="badge draft">Draft - publish to enable QR</span>}</h2>
+        <div className="live-panel" data-testid="live-panel">
+          <span className={`live-state ${liveOn && live.conn === 'live' ? 'ok' : ''}`} data-testid="live-state" data-conn={live.conn}>
+            {!liveOn ? 'Remote is off. Switch it on to list this presentation on the Remote page.'
+              : live.conn === 'live' ? `● Live on the Remote page${live.remotes ? ` · ${live.remotes} phone${live.remotes > 1 ? 's' : ''} connected` : ' · waiting for a phone'}`
+              : '○ Connecting to the live hub…'}
+          </span>
+          {liveOn && <span className="small muted">On the phone open <b>{base().replace(/^https?:\/\//, '')}remote.html</b> and tap this presentation.</span>}
+          <label className="small">Presenter name <input value={who} onChange={e => saveWho(e.target.value)} placeholder="e.g. Chaplain Baek" data-testid="presenter-name" style={{ width: '12rem' }} /></label>
+          <label className="small" title="Off by default. Requires typing a code on the phone; for when you want only your phone to control the slides."><input type="checkbox" checked={secure} onChange={e => toggleSecure(e.target.checked)} data-testid="secure-toggle" /> Secure pairing code</label>
+        </div>
         {remote && paired && (
           <div className="remote-bar-host" data-testid="remote-paired">
             <span className={phoneConnected ? 'ok' : ''} data-testid="host-status">{phoneConnected ? '● Phone remote connected' : '○ Phone remote paired, not heard from in a minute'} <span className="small muted">({statusLine})</span></span>
@@ -538,6 +840,7 @@ function Presenter({ id, nav }) {
             <button aria-label="Previous slide" data-testid="fs-prev" onClick={() => go(-1)}>‹</button>
             <span data-testid="fs-counter">{idx + 1} / {total}</span>
             <button aria-label="Next slide" data-testid="fs-next" onClick={() => go(1)}>›</button>
+            {liveOn && <span className={`dot ${live.remotes ? 'ok' : ''}`} title="Remote on" />}
             {remote && <span className={`dot ${phoneConnected ? 'ok' : ''}`} title={statusLine} />}
             {remote && <span className="fs-text" data-testid="fs-paired">{phoneConnected ? 'Paired' : 'Remote on'}</span>}
             {remote && <button className="fs-text" data-testid="fs-end-remote" onClick={stopRemote}>End remote</button>}
@@ -550,8 +853,8 @@ function Presenter({ id, nav }) {
 }
 
 // ---------- Phone remote (?remote=CODE) ----------
-function RemoteControl({ code: initial }) {
-  const [code, setCode] = useState(initial && validCode(initial) ? initial : '')
+function RemoteControl({ code: initial, liveId, nav }) {
+  const [code, setCode] = useState(liveId ? `live:${liveId}` : initial && validCode(initial) ? initial : '')
   const [entered, setEntered] = useState(initial || '')
   const [state, setState] = useState(null)
   const [status, setStatus] = useState({ state: 'deriving' })
@@ -597,12 +900,22 @@ function RemoteControl({ code: initial }) {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
+  // Live (demo) mode also loads the full deck from the server so pictures and PDF pages show on the phone.
+  const [deck, setDeck] = useState(null)
   useEffect(() => {
     if (!code) return
     setState(null)
-    ref.current = startRemote(code, { onState: setState, onStatus: setStatus })
+    ref.current = liveId ? startLiveRemote(liveId, { onState: setState, onStatus: setStatus }) : startRemote(code, { onState: setState, onStatus: setStatus })
     return () => ref.current?.stop()
   }, [code])
+  useEffect(() => {
+    if (!liveId || !state?.deckId || deck?.id === state.deckId) return
+    fetchServerDeck(state.deckId).then(d => d && setDeck(d)).catch(() => {})
+  }, [state?.deckId])
+  if (state && deck && deck.id === state.deckId && deck.slides?.length === state.total) {
+    state.cur = deck.slides[state.idx] || state.cur
+    state.next = deck.slides[state.idx + 1] || null
+  }
   const send = c => ref.current?.send(c)
   // Same next/prev commands the on-screen buttons already send. One tap, one command.
   const navigateHalf = (e, fromPointer) => {
@@ -647,6 +960,7 @@ function RemoteControl({ code: initial }) {
     )
   }
   const LABEL = { deriving: 'Securing connection…', connecting: 'Connecting…', waiting: 'Pairing with the laptop…', connected: 'Connected', notfound: 'Presenter not found', busy: 'Another phone is in control', ended: 'Remote session ended', lost: 'Connection lost, re-pair' }
+  if (liveId) Object.assign(LABEL, { waiting: 'Joining the presentation…', notfound: 'Presentation is no longer live', ended: 'Presenter turned the remote off', lost: 'Reconnecting…' })
   const ok = status.state === 'connected'
   const bad = ['notfound', 'busy', 'ended', 'lost'].includes(status.state)
   const inFs = fsKind !== 'off'
@@ -704,8 +1018,9 @@ function RemoteControl({ code: initial }) {
         {status.state !== 'connected' && status.state !== 'ended' && status.state !== 'busy' && <button className="btn" data-testid="r-retry" onClick={() => ref.current?.nudge()}>Retry</button>}
         {status.state === 'lost'
           ? <button className="btn" data-testid="r-repair" onClick={() => { ref.current?.repair(); window.location.reload() }}>Re-pair</button>
-          : status.state === 'ended' || status.state === 'busy'
-          ? <button className="btn" onClick={() => { window.history.replaceState({}, '', '?remote'); setCode(''); setEntered('') }}>Enter a new code</button>
+          : status.state === 'ended' || status.state === 'busy' || (liveId && status.state === 'notfound')
+          ? (liveId ? <button className="btn" onClick={() => nav({ mode: 'remote-list' })}>Back to live presentations</button>
+            : <button className="btn" onClick={() => { window.history.replaceState({}, '', '?remote'); setCode(''); setEntered('') }}>Enter a new code</button>)
           : state ? <>
           <div className="remote-title" data-testid="remote-title">{state.sermonTitle || state.title}</div>
           <div className="remote-label">Now: <b data-testid="remote-counter">{state.idx + 1} / {state.total}</b>{state.black && <span className="badge draft">BLACK</span>}</div>
@@ -724,8 +1039,10 @@ function RemoteControl({ code: initial }) {
           {state.notes && <div className="notes"><b>Notes:</b> {state.notes}</div>}
           <div className="remote-label">Next:</div>
           {state.next ? <SlideStage slide={state.next} className="remote-next" /> : <p className="muted">End of presentation</p>}
-        </> : !bad && <p className="muted">Waiting for the presenter laptop… Make sure the presenter page is open with its Remote panel showing this code.</p>}
-        <p className="small muted" style={{ marginTop: '1.5rem' }}>Code {formatCode(code)}</p>
+        </> : !bad && <p className="muted">{liveId ? 'Connecting to the presenter laptop…' : 'Waiting for the presenter laptop… Make sure the presenter page is open with its Remote panel showing this code.'}</p>}
+        {liveId
+          ? <p className="small muted" style={{ marginTop: '1.5rem' }}><a href="remote.html" onClick={e => { e.preventDefault(); nav({ mode: 'remote-list' }) }} data-testid="back-to-list">‹ All live presentations</a></p>
+          : <p className="small muted" style={{ marginTop: '1.5rem' }}>Code {formatCode(code)}</p>}
       </main>
       </>}
     </div>
